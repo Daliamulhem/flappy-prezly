@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
+<title>Flappy Prezly</title>
+<style>
+  :root{--ink:#120c2b;--sky:#20124d;--shadow:0 10px 30px rgba(0,0,0,.25)}
+  html,body{height:100%;margin:0;background:radial-gradient(1200px 700px at 50% -200px,#2b1f69 0%,var(--sky) 45%,var(--ink) 90%);font-family:ui-rounded,system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif}
+  .wrap{position:fixed;inset:0;display:grid;place-items:center}
+  canvas{width:min(100vw,100vh*0.65);height:min(100vh,100vw/0.65);aspect-ratio:.65;border-radius:24px;box-shadow:var(--shadow);background:transparent}
+  .hud{position:fixed;top:12px;left:50%;transform:translateX(-50%);display:flex;gap:14px;color:#fff;font-weight:800;text-shadow:0 2px 6px rgba(0,0,0,.4)}
+  .pill{background:rgba(255,255,255,.12);padding:.35rem .7rem;border-radius:999px;border:1px solid rgba(255,255,255,.2)}
+  .title{position:fixed;top:16px;left:16px;color:#fff;font-weight:900}
+  .cta{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);display:flex;gap:10px}
+  .btn{border:0;border-radius:999px;padding:.75rem 1rem;font-weight:900;color:#fff;background:linear-gradient(180deg,#ff6d6d,#f34f4f);box-shadow:var(--shadow);cursor:pointer}
+  .btn.secondary{background:linear-gradient(180deg,#5cd2ff,#2fb1f5)}
+  .overlay{position:fixed;inset:0;display:none;place-items:center;background:rgba(10,5,30,.35);backdrop-filter:blur(2px)}
+  .card{background:linear-gradient(180deg,rgba(255,255,255,.18),rgba(255,255,255,.08));border:1px solid rgba(255,255,255,.25);color:#fff;border-radius:20px;padding:18px;max-width:92vw;text-align:center;box-shadow:var(--shadow)}
+  .big{font-size:28px;font-weight:900;margin:6px 0 2px}
+  .sub{opacity:.9;margin-bottom:12px}
+</style>
+</head>
+<body>
+  <div class="title">Flappy Prezly <small style="opacity:.75;font-weight:600;display:block">Tap / Space / ↑ to flap</small></div>
+  <div class="hud">
+    <div class="pill">Score: <span id="score">0</span></div>
+    <div class="pill">Best: <span id="best">0</span></div>
+    <div class="pill">Speed: <span id="spd">1.0×</span></div>
+  </div>
+
+  <div class="wrap"><canvas id="game" width="560" height="860"></canvas></div>
+
+  <div class="cta">
+    <button class="btn secondary" id="btnPause">Pause</button>
+    <button class="btn" id="btnRetry">Retry</button>
+  </div>
+
+  <div class="overlay" id="overlay">
+    <div class="card">
+      <div class="big" id="ovTitle">Flappy Prezly!</div>
+      <div class="sub" id="ovSub">Tap / Space / ↑ to flap. Go between the obstacles.</div>
+      <div style="display:flex;gap:10px;justify-content:center">
+        <button class="btn" id="btnStart">Start</button>
+        <button class="btn" id="btnOverlayRetry" style="display:none">Retry</button>
+        <button class="btn secondary" id="btnMute">Mute: Off</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  const WORLD = { w: 560, h: 860, ground: 60 };
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  function fit(){
+    const dpr=Math.min(2,window.devicePixelRatio||1);
+    canvas.width = Math.floor(WORLD.w*dpr);
+    canvas.height= Math.floor(WORLD.h*dpr);
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+  }
+  fit(); addEventListener('resize',fit);
+
+  // UI
+  const scoreEl=document.getElementById('score');
+  const bestEl=document.getElementById('best');
+  const spdEl=document.getElementById('spd');
+  const overlay=document.getElementById('overlay');
+  const btnStart=document.getElementById('btnStart');
+  const btnORetry=document.getElementById('btnOverlayRetry');
+  const btnRetry=document.getElementById('btnRetry');
+  const btnPause=document.getElementById('btnPause');
+  const btnMute=document.getElementById('btnMute');
+  const LSKEY='flappyPrezlyHighScoreV3';
+
+  const COLUMN_COLORS = ['#FFC952','#805AF9','#4EFAA8','#0DECFB'];
+
+  const state={
+    running:false, paused:false, t:0,
+    speed:160, speedMult:1,
+    gravity:1500, jump:-440,
+    score:0, best:Number(localStorage.getItem(LSKEY)||0),
+    obstacles:[], nextObsAt:0,
+    // wider vertical gap + slightly farther horizontal spacing
+    gap:260, minGap:210, spawnMin:320, spawnMax:390,
+    red:{x:120,y:WORLD.h/2,r:38,vy:0,rot:0},
+    muted:false
+  };
+  bestEl.textContent=state.best;
+
+  // synth sfx
+  const AC=new (window.AudioContext||window.webkitAudioContext)();
+  function beep({f=420,type='square',time=.12,gain=.14,slide=0}){
+    if(state.muted) return;
+    const o=AC.createOscillator(), g=AC.createGain(), now=AC.currentTime;
+    o.type=type; o.frequency.value=f;
+    if(slide) o.frequency.exponentialRampToValueAtTime(Math.max(30,f+slide), now+time);
+    g.gain.setValueAtTime(0,now); g.gain.linearRampToValueAtTime(gain,now+.01); g.gain.exponentialRampToValueAtTime(.0001,now+time);
+    o.connect(g); g.connect(AC.destination); o.start(); o.stop(now+time+.1);
+  }
+  const SFX={flap(){beep({f:520,type:'triangle',slide:120})}, score(){beep({f:700,slide:280})}, crash(){beep({f:200,type:'sawtooth',slide:-160,time:.22,gain:.18})}, start(){beep({f:450,slide:160})}};
+
+  // overlay states
+  function resetOverlayForStart(){
+    document.getElementById('ovTitle').textContent='Flappy Prezly!';
+    document.getElementById('ovSub').textContent='Tap / Space / ↑ to flap. Go between the obstacles.';
+    btnStart.style.display='inline-block'; btnORetry.style.display='none';
+  }
+  function reset(){
+    state.running=false; state.paused=false; state.t=0;
+    state.speed=160; state.speedMult=1; state.score=0;
+    state.gap=260; state.obstacles.length=0; state.nextObsAt=0;
+    state.red.x=120; state.red.y=WORLD.h/2; state.red.vy=0; state.red.rot=0;
+    scoreEl.textContent=0; spdEl.textContent='1.0×';
+    resetOverlayForStart(); overlay.style.display='grid';
+  }
+  function start(autoFlap=true){
+    overlay.style.display='none';
+    state.running=true; SFX.start();
+    if (autoFlap) { // immediate first jump after Start/Retry
+      state.red.vy = state.jump; state.red.rot = -0.35;
+    }
+    last=performance.now(); requestAnimationFrame(loop);
+  }
+  function gameOver(){
+    state.running=false; SFX.crash();
+    state.best=Math.max(state.best,state.score); localStorage.setItem(LSKEY,String(state.best)); bestEl.textContent=state.best;
+    const t=document.getElementById('ovTitle'); const s=document.getElementById('ovSub');
+    t.textContent='Kaboom! Game Over';
+    s.innerHTML=`Score: <b>${state.score}</b> • Best: <b>${state.best}</b><br>Press <b>Retry</b> to flap again.`;
+    btnStart.style.display='none'; btnORetry.style.display='inline-block'; overlay.style.display='grid';
+  }
+
+  function flap(){ if(!state.running) return; state.red.vy=state.jump; state.red.rot=-0.35; SFX.flap(); }
+  function togglePause(){ if(!state.running) return; state.paused=!state.paused; btnPause.textContent=state.paused?'Resume':'Pause'; if(!state.paused){ last=performance.now(); requestAnimationFrame(loop); } }
+
+  // inputs
+  addEventListener('keydown',e=>{
+    if(['Space','ArrowUp','KeyW'].includes(e.code)){ e.preventDefault(); flap(); }
+    if(e.code==='KeyP') togglePause();
+    if(e.code==='KeyR'){ reset(); start(); }
+  });
+  canvas.addEventListener('pointerdown',flap,{passive:true});
+  btnStart.addEventListener('click',()=>start(true));
+  btnORetry.addEventListener('click',()=>{ reset(); start(true); });
+  btnRetry.addEventListener('click',()=>{ reset(); start(true); });
+  btnPause.addEventListener('click',togglePause);
+  btnMute.addEventListener('click',()=>{ state.muted=!state.muted; btnMute.textContent='Mute: ' + (state.muted?'On':'Off'); });
+
+  // background (kept as-is colorwise)
+  const stars=Array.from({length:80},()=>({x:Math.random()*WORLD.w,y:Math.random()*WORLD.h,r:.8+Math.random()*1.2}));
+  const bubbles=Array.from({length:10},()=>({x:Math.random()*WORLD.w,y:80+Math.random()*WORLD.h*.6,s:24+Math.random()*34}));
+  function drawBG(dt,vx){
+    ctx.save(); ctx.fillStyle='white'; ctx.globalAlpha=.9;
+    for(const s of stars){ s.x-=vx*.15*dt; if(s.x<-3) s.x+=WORLD.w+6; ctx.beginPath(); ctx.arc(s.x,s.y,s.r,0,Math.PI*2); ctx.fill(); }
+    ctx.restore();
+    ctx.save(); ctx.globalAlpha=.16; ctx.fillStyle='rgba(130,110,255,.9)';
+    for(const b of bubbles){ b.x-=vx*.35*dt; b.y+=Math.sin((state.t+b.s)*.001)*.06; if(b.x<-b.s){ b.x=WORLD.w+b.s; b.y=80+Math.random()*WORLD.h*.7; } ctx.beginPath(); ctx.arc(b.x,b.y,b.s,0,Math.PI*2); ctx.fill(); }
+    ctx.restore();
+    ctx.fillStyle='rgba(255,255,255,.09)'; ctx.fillRect(0,WORLD.h-WORLD.ground,WORLD.w,WORLD.ground);
+  }
+
+  // hero (exact style)
+  function drawHero(){
+    const r=state.red;
+    // shadow
+    ctx.save(); ctx.globalAlpha=.25; const sy=Math.min(WORLD.h-(WORLD.ground+4), r.y+r.r+40);
+    ctx.beginPath(); ctx.ellipse(r.x+4,sy,r.r*.9,10,0,0,Math.PI*2); ctx.fillStyle='#000'; ctx.fill(); ctx.restore();
+
+    ctx.save(); ctx.translate(r.x,r.y); ctx.rotate(r.rot);
+    const grad=ctx.createRadialGradient(-10,-10,20,10,10,r.r+8);
+    grad.addColorStop(0,'#ff8a82'); grad.addColorStop(1,'#fb726d');
+    ctx.fillStyle=grad;
+    ctx.beginPath(); ctx.arc(0,0,r.r,0,Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(8,8,r.r,Math.PI*.2,Math.PI*1.2); ctx.strokeStyle='rgba(0,0,0,.12)'; ctx.lineWidth=12; ctx.stroke();
+
+    ctx.fillStyle='#20143e'; ctx.fillRect(-10,-6,6,10); ctx.fillRect(4,-6,6,10);
+    ctx.beginPath(); ctx.arc(0,4,7,0,Math.PI); ctx.fill();
+
+    ctx.fillStyle='rgba(0,0,0,.18)'; ctx.font='bold 18px ui-rounded,system-ui,sans-serif'; ctx.textAlign='center'; ctx.fillText('pl.',1,8);
+    ctx.restore();
+  }
+
+  // geometry helpers
+  function roundRect(x,y,w,h,r){r=Math.min(r,w/2,h/2);ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();}
+  function circleRectCollide(cx,cy,cr,rx,ry,rw,rh){
+    const x=Math.max(rx,Math.min(cx,rx+rw));
+    const y=Math.max(ry,Math.min(cy,ry+rh));
+    const dx=cx-x, dy=cy-y;
+    return (dx*dx + dy*dy) < cr*cr;
+  }
+
+  // obstacles
+  function drawObstacle(o){
+    const topH = o.gapY - state.gap/2;
+    const botY = o.gapY + state.gap/2;
+    const botH = WORLD.h - botY - WORLD.ground;
+    ctx.fillStyle=o.color;
+    roundRect(o.x,-6,o.width,topH+6,22); ctx.fill();
+    roundRect(o.x,botY,o.width,botH,22); ctx.fill();
+    ctx.save(); ctx.globalAlpha=.22; ctx.fillStyle='#fff';
+    for(let y=-10;y<WORLD.h;y+=16){ ctx.fillRect(o.x+6,y,10,8); ctx.fillRect(o.x+o.width-18,y+8,10,8); }
+    ctx.restore();
+  }
+  function spawnObstacle(){
+    state.gap = Math.max(state.minGap, state.gap - 0.6);
+    const marginTop = 70, marginBottom = 80;
+    const minY = state.gap/2 + marginTop;
+    const maxY = WORLD.h - WORLD.ground - state.gap/2 - marginBottom;
+    const gapY = minY + Math.random()*(maxY-minY);
+    const width=90, x=WORLD.w+40;
+    const color = COLUMN_COLORS[Math.floor(Math.random()*COLUMN_COLORS.length)];
+    state.obstacles.push({x,width,gapY,color,passed:false});
+  }
+
+  // loop
+  let last=performance.now();
+  function loop(now){
+    if(!state.running||state.paused) return;
+    const dt=Math.min(.033,(now-last)/1000); last=now; state.t+=dt*1000;
+
+    state.speedMult=Math.min(2.6,1+state.t/60000);
+    const vx=state.speed*state.speedMult; spdEl.textContent=state.speedMult.toFixed(1)+'×';
+
+    state.red.vy += state.gravity*dt;
+    state.red.y  += state.red.vy*dt;
+    state.red.rot= Math.min(0.6, state.red.rot + dt*2);
+
+    if(state.red.y - state.red.r < 0){ state.red.y = state.red.r; state.red.vy = 80; }
+    if(state.red.y + state.red.r > WORLD.h - WORLD.ground){ state.red.y = WORLD.h - WORLD.ground - state.red.r; return gameOver(); }
+
+    state.nextObsAt -= vx*dt;
+    if(state.nextObsAt<=0){ spawnObstacle(); state.nextObsAt = state.spawnMin + Math.random()*(state.spawnMax-state.spawnMin); }
+
+    for(let i=state.obstacles.length-1;i>=0;i--){
+      const o=state.obstacles[i]; o.x -= vx*dt; if(o.x + o.width < -20) state.obstacles.splice(i,1);
+    }
+
+    for(const o of state.obstacles){
+      if(!o.passed && o.x + o.width < state.red.x - state.red.r){ o.passed=true; state.score++; scoreEl.textContent=state.score; SFX.score(); }
+      const topH=o.gapY - state.gap/2, botY=o.gapY + state.gap/2, botH=WORLD.h - botY - WORLD.ground;
+      if(circleRectCollide(state.red.x,state.red.y,state.red.r,o.x,-6,o.width,topH+6) ||
+         circleRectCollide(state.red.x,state.red.y,state.red.r,o.x,botY,o.width,botH)){
+        return gameOver();
+      }
+    }
+
+    ctx.clearRect(0,0,WORLD.w,WORLD.h);
+    drawBG(dt,vx);
+    for(const o of state.obstacles) drawObstacle(o);
+    drawHero();
+
+    requestAnimationFrame(loop);
+  }
+
+  // boot
+  reset();
+})();
+</script>
+</body>
+</html>
